@@ -32,51 +32,80 @@ El correo no se envía a un servidor SMTP: queda persistido como un registro de 
 
 ## Arquitectura
 
-```text
-                         POST /api/orders
-                                |
-                                v
-                         +--------------+
-                         |  order-api   |  :8080   H2 orderdb
-                         |  PENDING     |
-                         +--------------+
-                                |
-                    publica OrderEventDTO
-                                |
-                                v
-                    [ orderFanoutExchange ]          Fanout
-                     /          |           \
-                    v           v            v
-           inventoryQueue  shippingQueue  notificationQueue
-                    |           |            |
-                    v           v            v
-           inventory-service  shipping-    notification-
-              :8081           service      service
-           H2 inventorydb     :8083        :8082
-                              H2 shipping  H2 notification
+```mermaid
+flowchart TB
+    Cliente(["Cliente"])
 
-           si hay stock                         si no hay stock
-                |                                      |
-                | CONFIRMED                            | reintentos (3)
-                |                                      v
-                |                            [ failedOrdersExchange ]  DLX Fanout
-                |                                      |
-                |                                      v
-                |                              failedOrdersQueue
-                |                                      |
-                v                                      v REJECTED
-                    [ orderSagaDirectExchange ]        Direct
-                      routing key order.confirmed
-                      routing key order.rejected
-                                |
-                                v
-                         orderStatusQueue  --> order-api
-                         (CONFIRMED o CANCELLED)
+    subgraph pedidos ["order-api · :8080 · H2 orderdb"]
+        Crear["POST /api/orders<br/>persiste PENDING"]
+        Estado["actualiza a<br/>CONFIRMED o CANCELLED"]
+        StatusQ[("orderStatusQueue")]
+        StatusQ --> Estado
+    end
 
-           order.rejected también está pensado para:
-             shippingCompensationQueue      --> envío CANCELLED
-             notificationCompensationQueue  --> correo de cancelación
+    Fanout{{"orderFanoutExchange<br/>Fanout"}}
+    Saga{{"orderSagaDirectExchange<br/>Direct"}}
+
+    subgraph inventario ["inventory-service · :8081 · H2 inventorydb"]
+        InvQ[("inventoryQueue<br/>x-dead-letter-exchange")]
+        Decision{"¿hay stock?"}
+        Reserva["descuenta stock"]
+        Reintentos["3 reintentos<br/>2 s · 4 s · 8 s"]
+        DLX{{"failedOrdersExchange<br/>DLX Fanout"}}
+        DLQ[("failedOrdersQueue<br/>DLQ")]
+        Auditoria["guarda FailedOrderRecord<br/>publica REJECTED"]
+        InvQ --> Decision
+        Decision -->|sí| Reserva
+        Decision -->|no| Reintentos
+        Reintentos -->|"mensaje rechazado"| DLX
+        DLX --> DLQ
+        DLQ --> Auditoria
+    end
+
+    subgraph envios ["shipping-service · :8083 · H2 shippingdb"]
+        ShipQ[("shippingQueue")]
+        Envio["crea envío<br/>READY_FOR_DISPATCH"]
+        ShipComp[("shippingCompensationQueue")]
+        EnvioCancel["marca CANCELLED"]
+        ShipQ --> Envio
+        ShipComp --> EnvioCancel
+    end
+
+    subgraph avisos ["notification-service · :8082 · H2 notificationdb"]
+        NotifQ[("notificationQueue")]
+        Aviso["registra aviso<br/>pedido en proceso"]
+        NotifComp[("notificationCompensationQueue")]
+        Disculpa["registra correo<br/>de cancelación"]
+        NotifQ --> Aviso
+        NotifComp --> Disculpa
+    end
+
+    Cliente -->|"HTTP"| Crear
+    Crear -->|"publica OrderEventDTO"| Fanout
+    Fanout --> InvQ
+    Fanout --> ShipQ
+    Fanout --> NotifQ
+
+    Reserva -->|"order.confirmed"| Saga
+    Auditoria -->|"order.rejected"| Saga
+    Saga -->|"order.confirmed<br/>order.rejected"| StatusQ
+    Saga -.->|"order.rejected"| ShipComp
+    Saga -.->|"order.rejected"| NotifComp
+
+    classDef servicio fill:#e8f4fc,stroke:#1d6fa5,color:#0b3a5b
+    classDef exchange fill:#fff4e0,stroke:#c47b12,color:#5c3b00
+    classDef cola fill:#eef7ee,stroke:#2f7d4a,color:#143d24
+    classDef decision fill:#fdecec,stroke:#b33a3a,color:#5c1515
+    classDef cliente fill:#f3f0fb,stroke:#5b4b8a,color:#2c2348
+
+    class Crear,Estado,Reserva,Reintentos,Auditoria,Envio,EnvioCancel,Aviso,Disculpa servicio
+    class Fanout,DLX,Saga exchange
+    class StatusQ,InvQ,ShipQ,NotifQ,DLQ,ShipComp,NotifComp cola
+    class Decision decision
+    class Cliente cliente
 ```
+
+Los exchanges van en ámbar, las colas en verde y los pasos de cada servicio en azul. Las flechas discontinuas son el enlace previsto de la compensación: `order.rejected` debería llegar a envíos y notificaciones. Con el código actual esas colas quedan unidas al Fanout del pedido nuevo; el detalle está al final del documento.
 
 Hay cuatro procesos Spring Boot independientes. No hay API Gateway ni servicio de descubrimiento. RabbitMQ es el único punto de integración.
 
@@ -127,15 +156,15 @@ El nombre real de la cola de estado en el código incluye un espacio final: `ord
 
 Los mensajes se serializan a JSON con `JacksonJsonMessageConverter`.
 
-### Reintentos y letra muerta
+### Reintentos y DLQ
 
 Solo inventario reintenta. Si `deductStock` lanza `InsufficientStockException` (producto inexistente o unidades insuficientes):
 
 - el listener no reencola el mensaje (`default-requeue-rejected=false`);
 - Spring AMQP reintenta hasta 3 veces;
 - espera inicial de 2 segundos, con multiplicador 2 (2 s, 4 s, 8 s);
-- al agotar los intentos, RabbitMQ mueve el mensaje al exchange `failedOrdersExchange`;
-- `failedOrdersQueue` lo consume, guarda un `FailedOrderRecord` y publica el rechazo de la saga.
+- al agotar los intentos, RabbitMQ mueve el mensaje al exchange `failedOrdersExchange` (DLX);
+- la DLQ `failedOrdersQueue` lo consume, guarda un `FailedOrderRecord` y publica el rechazo de la saga.
 
 El stock no se descuenta cuando la validación falla: la excepción se lanza antes del `save`.
 
@@ -288,7 +317,7 @@ Orden sugerido: RabbitMQ, inventory-service, shipping-service, notification-serv
 ## Estructura del repositorio
 
 ```text
-laboratorio_practico_4_rabbitmq_patron_saga/
+rabbitmq-sistema-pedidos-ecommerce/
 ├── order-api/order-api/
 ├── inventory-service/inventory-service/
 ├── notification-service/notification-service/
